@@ -9,6 +9,7 @@
 #include "FileIndex.h"
 #include "CollectMacros.h"
 #include "ParsedAST.h"
+#include "SourceCode.h"
 #include "clang-include-cleaner/Record.h"
 #include "index/Index.h"
 #include "index/MemIndex.h"
@@ -470,8 +471,14 @@ void FileIndex::updatePreamble(PathRef Path, llvm::StringRef Version,
 
 void FileIndex::updateMain(PathRef Path, ParsedAST &AST) {
   auto Contents = indexMainDecls(AST);
+  // Symbols and references are located in the canonical path. MergedIndex needs
+  // the same path to ignore outdated results of the static index for this file.
+  const SourceManager &SM = AST.getSourceManager();
+  std::optional<std::string> CanonicalPath;
+  if (auto MainFile = SM.getFileEntryRefForID(SM.getMainFileID()))
+    CanonicalPath = getCanonicalPath(*MainFile, SM.getFileManager());
   MainFileSymbols.update(
-      URI::create(Path).toString(),
+      URI::create(CanonicalPath ? *CanonicalPath : Path).toString(),
       std::make_unique<SymbolSlab>(std::move(std::get<0>(Contents))),
       std::make_unique<RefSlab>(std::move(std::get<1>(Contents))),
       std::make_unique<RelationSlab>(std::move(std::get<2>(Contents))),

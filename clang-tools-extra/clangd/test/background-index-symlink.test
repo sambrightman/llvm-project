@@ -10,16 +10,19 @@
 # RUN: sed -e "s|DIR|%/t/link|g" %t/refs.jsonrpc.tmpl > %t/refs.jsonrpc
 # RUN: clangd -background-index -lit-test < %t/refs.jsonrpc > %t/out
 # RUN: FileCheck %t/refs.jsonrpc < %t/out
+# RUN: FileCheck %t/refs.jsonrpc --check-prefix=ONCE < %t/out
 # RUN: rm -rf %t/real/.cache
 #
 # The client may use the real path instead.
 # RUN: sed -e "s|DIR|%/t/real|g" %t/refs.jsonrpc.tmpl > %t/real.jsonrpc
 # RUN: clangd -background-index -lit-test < %t/real.jsonrpc > %t/out
 # RUN: FileCheck %t/refs.jsonrpc < %t/out
+# RUN: FileCheck %t/refs.jsonrpc --check-prefix=ONCE < %t/out
 #
 # Again, with the index read from disk.
 # RUN: clangd -background-index -lit-test < %t/refs.jsonrpc > %t/out
 # RUN: FileCheck %t/refs.jsonrpc < %t/out
+# RUN: FileCheck %t/refs.jsonrpc --check-prefix=ONCE < %t/out
 
 #--- compile_commands.json.tmpl
 [
@@ -53,6 +56,11 @@ int c = foo();
 {"jsonrpc":"2.0","id":1,"method":"sync","params":null}
 ---
 {"jsonrpc":"2.0","id":2,"method":"textDocument/references","params":{"textDocument":{"uri":"file://DIR/main.cpp"},"position":{"line":1,"character":8},"context":{"includeDeclaration":false}}}
+# Each file is reported once, whether or not it is open.
+# ONCE:          "id": 2,
+# ONCE-COUNT-3:  "uri":
+# ONCE-NOT:      "uri":
+# ONCE:          "id": 3,
 # CHECK:       "id": 2,
 # CHECK-DAG:   "uri": "file://{{.*}}/main.cpp"
 # CHECK-DAG:   "uri": "file://{{.*}}/open.cpp"

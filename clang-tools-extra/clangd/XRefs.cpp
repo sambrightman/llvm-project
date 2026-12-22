@@ -1834,6 +1834,13 @@ ReferencesResult findReferences(ParsedAST &AST, Position Pos, uint32_t Limit,
         });
     }
   }
+  // The index has the canonical path of the main file, the client may not.
+  std::optional<std::string> CanonicalMainFile;
+  if (auto MainFile = SM.getFileEntryRefForID(SM.getMainFileID()))
+    CanonicalMainFile = getCanonicalPath(*MainFile, SM.getFileManager());
+  auto IsMainFile = [&](PathRef File) {
+    return File == MainFilePath || File == CanonicalMainFile;
+  };
   // Now query the index for references from other files.
   auto QueryIndex = [&](llvm::DenseSet<SymbolID> IDs, bool AllowAttributes,
                         bool AllowMainFileSymbols) {
@@ -1856,8 +1863,7 @@ ReferencesResult findReferences(ParsedAST &AST, Position Pos, uint32_t Limit,
     Results.HasMore |= Index->refs(Req, [&](const Ref &R) {
       auto LSPLoc = toLSPLocation(R.Location, MainFilePath);
       // Avoid indexed results for the main file - the AST is authoritative.
-      if (!LSPLoc ||
-          (!AllowMainFileSymbols && LSPLoc->uri.file() == MainFilePath))
+      if (!LSPLoc || (!AllowMainFileSymbols && IsMainFile(LSPLoc->uri.file())))
         return;
       ReferencesResult::Reference Result;
       Result.Loc = {std::move(*LSPLoc), std::nullopt};
