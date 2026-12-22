@@ -590,6 +590,8 @@ class DirectoryBasedGlobalCompilationDatabase::BroadcastThread::Filter {
     DirInfo *Parent = nullptr;
   };
   llvm::StringMap<DirInfo> Dirs;
+  // Set once it is needed.
+  std::optional<llvm::ErrorOr<llvm::vfs::Status>> ThisDirStatus;
 
   // A search path starts at a directory, and either includes ancestors or not.
   using SearchPath = llvm::PointerIntPair<DirInfo *, 1>;
@@ -646,6 +648,17 @@ class DirectoryBasedGlobalCompilationDatabase::BroadcastThread::Filter {
     }
   }
 
+  // Whether Dir is the directory of the CDB that we're broadcasting. If that
+  // was found through a symlink, it may list its files by their real path, or
+  // the other way around.
+  bool isThisDir(PathRef Dir) {
+    auto FS = Parent.Opts.TFS.view(/*CWD=*/std::nullopt);
+    if (!ThisDirStatus)
+      ThisDirStatus = FS->status(ThisDir);
+    auto Status = FS->status(Dir);
+    return Status && *ThisDirStatus && Status->equivalent(**ThisDirStatus);
+  }
+
   // Should we include a file from this search path?
   bool shouldInclude(SearchPath P) {
     DirInfo *Info = P.getPointer();
@@ -662,7 +675,11 @@ class DirectoryBasedGlobalCompilationDatabase::BroadcastThread::Filter {
           nullptr != Info->Cache->get(Parent.Opts.TFS, ShouldBroadcast,
                                       /*FreshTime=*/IgnoreCache,
                                       /*FreshTimeMissing=*/IgnoreCache);
-      Info->State = Exists ? DirInfo::OtherCDB : DirInfo::Missing;
+      if (!Exists)
+        Info->State = DirInfo::Missing;
+      else
+        Info->State = isThisDir(Info->Cache->Path) ? DirInfo::TargetCDB
+                                                   : DirInfo::OtherCDB;
     }
     // If we have a CDB, include the file if it's the target CDB only.
     if (Info->State != DirInfo::Missing)

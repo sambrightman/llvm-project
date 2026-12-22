@@ -1,0 +1,63 @@
+# The project is opened through a symlink, and the compilation database uses it
+# too. References in files that are not open come from the background index.
+#
+# UNSUPPORTED: system-windows
+#
+# RUN: rm -rf %t
+# RUN: split-file %s %t
+# RUN: ln -s %/t/real %t/link
+# RUN: sed -e "s|DIR|%/t/link|g" %t/compile_commands.json.tmpl > %t/real/compile_commands.json
+# RUN: sed -e "s|DIR|%/t/link|g" %t/refs.jsonrpc.tmpl > %t/refs.jsonrpc
+# RUN: clangd -background-index -lit-test < %t/refs.jsonrpc > %t/out
+# RUN: FileCheck %t/refs.jsonrpc < %t/out
+# RUN: rm -rf %t/real/.cache
+#
+# The client may use the real path instead.
+# RUN: sed -e "s|DIR|%/t/real|g" %t/refs.jsonrpc.tmpl > %t/real.jsonrpc
+# RUN: clangd -background-index -lit-test < %t/real.jsonrpc > %t/out
+# RUN: FileCheck %t/refs.jsonrpc < %t/out
+#
+# Again, with the index read from disk.
+# RUN: clangd -background-index -lit-test < %t/refs.jsonrpc > %t/out
+# RUN: FileCheck %t/refs.jsonrpc < %t/out
+
+#--- compile_commands.json.tmpl
+[
+  {"directory": "DIR", "command": "clang++ main.cpp", "file": "DIR/main.cpp"},
+  {"directory": "DIR", "command": "clang++ open.cpp", "file": "DIR/open.cpp"},
+  {"directory": "DIR", "command": "clang++ other.cpp", "file": "DIR/other.cpp"}
+]
+
+#--- real/foo.h
+int foo();
+
+#--- real/main.cpp
+#include "foo.h"
+int a = foo();
+
+#--- real/open.cpp
+#include "foo.h"
+int b = foo();
+
+#--- real/other.cpp
+#include "foo.h"
+int c = foo();
+
+#--- refs.jsonrpc.tmpl
+{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"processId":123,"rootPath":"clangd","capabilities":{},"trace":"off"}}
+---
+{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file://DIR/main.cpp","languageId":"cpp","version":1,"text":"#include \"foo.h\"\nint a = foo();\n"}}}
+---
+{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file://DIR/open.cpp","languageId":"cpp","version":1,"text":"#include \"foo.h\"\nint b = foo();\n"}}}
+---
+{"jsonrpc":"2.0","id":1,"method":"sync","params":null}
+---
+{"jsonrpc":"2.0","id":2,"method":"textDocument/references","params":{"textDocument":{"uri":"file://DIR/main.cpp"},"position":{"line":1,"character":8},"context":{"includeDeclaration":false}}}
+# CHECK:       "id": 2,
+# CHECK-DAG:   "uri": "file://{{.*}}/main.cpp"
+# CHECK-DAG:   "uri": "file://{{.*}}/open.cpp"
+# CHECK-DAG:   "uri": "file://{{.*}}/other.cpp"
+---
+{"jsonrpc":"2.0","id":3,"method":"shutdown"}
+---
+{"jsonrpc":"2.0","method":"exit"}

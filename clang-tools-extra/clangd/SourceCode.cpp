@@ -530,6 +530,10 @@ std::optional<std::string> getCanonicalPath(const FileEntryRef F,
     }
   }
 
+  return getCanonicalPath(FilePath.str(), FileMgr);
+}
+
+std::string getCanonicalPath(PathRef AbsolutePath, FileManager &FileMgr) {
   // Handle the symbolic link path case where the current working directory
   // (getCurrentWorkingDirectory) is a symlink. We always want to the real
   // file path (instead of the symlink path) for the  C++ symbols.
@@ -542,15 +546,15 @@ std::optional<std::string> getCanonicalPath(const FileEntryRef F,
   //  The file path of Symbol is "/project/src/foo.h" instead of
   //  "/tmp/build/foo.h"
   if (auto Dir = FileMgr.getOptionalDirectoryRef(
-          llvm::sys::path::parent_path(FilePath))) {
+          llvm::sys::path::parent_path(AbsolutePath))) {
     llvm::SmallString<128> RealPath;
     llvm::StringRef DirName = FileMgr.getCanonicalName(*Dir);
     llvm::sys::path::append(RealPath, DirName,
-                            llvm::sys::path::filename(FilePath));
+                            llvm::sys::path::filename(AbsolutePath));
     return RealPath.str().str();
   }
 
-  return FilePath.str().str();
+  return AbsolutePath.str();
 }
 
 TextEdit toTextEdit(const FixItHint &FixIt, const SourceManager &M,

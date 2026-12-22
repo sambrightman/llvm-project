@@ -163,8 +163,15 @@ TextEdit toTextEdit(const FixItHint &FixIt, const SourceManager &M,
 /// This function should be used when paths needs to be used outside the
 /// component that generate it, so that paths are normalized as much as
 /// possible.
+///
+/// Only symlinks in the directory part are resolved, a file that is itself a
+/// symlink keeps its name.
 std::optional<std::string> getCanonicalPath(const FileEntryRef F,
                                             FileManager &FileMgr);
+/// Same as above, for a file that need not have been opened.
+/// If the directory of \p AbsolutePath does not exist, the path is returned
+/// unchanged.
+std::string getCanonicalPath(PathRef AbsolutePath, FileManager &FileMgr);
 
 /// Choose the clang-format style we should apply to a certain file.
 /// This will usually use FS to look for .clang-format directories.

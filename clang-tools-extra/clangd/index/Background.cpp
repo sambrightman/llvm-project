@@ -28,6 +28,7 @@
 #include "support/Threading.h"
 #include "support/ThreadsafeFS.h"
 #include "support/Trace.h"
+#include "clang/Basic/FileManager.h"
 #include "clang/Basic/SourceLocation.h"
 #include "clang/Basic/SourceManager.h"
 #include "clang/Basic/Stack.h"
@@ -322,6 +323,9 @@ llvm::Error BackgroundIndex::index(tooling::CompileCommand Cmd) {
   if (llvm::Error Err = Action->Execute())
     return Err;
 
+  // The index has the canonical paths of files, the command may not.
+  std::string MainFile =
+      getCanonicalPath(AbsolutePath, Clang->getFileManager());
   Action->EndSourceFile();
 
   Index.Cmd = Inputs.CompileCommand;
@@ -342,7 +346,7 @@ llvm::Error BackgroundIndex::index(tooling::CompileCommand Cmd) {
     for (auto &It : *Index.Sources)
       It.second.Flags |= IncludeGraphNode::SourceFlag::HadErrors;
   }
-  update(AbsolutePath, std::move(Index), ShardVersionsSnapshot, HadErrors);
+  update(MainFile, std::move(Index), ShardVersionsSnapshot, HadErrors);
 
   Rebuilder.indexedTU();
   return llvm::Error::success();
@@ -362,9 +366,21 @@ BackgroundIndex::loadProject(std::vector<std::string> MainFiles) {
              Config::BackgroundPolicy::Skip;
     });
   Rebuilder.startLoading();
+  // Shards are stored under canonical paths. Remember the original ones, as the
+  // compilation database may only know those.
+  llvm::StringMap<std::string> CanonicalToOriginal;
+  std::vector<std::string> CanonicalMainFiles;
+  {
+    FileManager FM(FileSystemOptions(), TFS.view(/*CWD=*/std::nullopt));
+    for (std::string &File : MainFiles) {
+      std::string Canonical = getCanonicalPath(File, FM);
+      if (CanonicalToOriginal.try_emplace(Canonical, std::move(File)).second)
+        CanonicalMainFiles.push_back(std::move(Canonical));
+    }
+  }
   // Load shards for all of the mainfiles.
   const std::vector<LoadedShard> Result =
-      loadIndexShards(MainFiles, IndexStorageFactory, CDB);
+      loadIndexShards(CanonicalMainFiles, IndexStorageFactory, CDB);
   size_t LoadedShards = 0;
   {
     // Update in-memory state.
@@ -411,7 +427,7 @@ BackgroundIndex::loadProject(std::vector<std::string> MainFiles) {
     // out a minimal set of TUs that will cover all the stale dependencies.
     // FIXME: Try looking at other TUs if no compile commands are available
     // for this TU, i.e TU was deleted after we performed indexing.
-    TUsToIndex.insert(TUForFile);
+    TUsToIndex.insert(CanonicalToOriginal.find(TUForFile)->second);
   }
 
   return {TUsToIndex.begin(), TUsToIndex.end()};
