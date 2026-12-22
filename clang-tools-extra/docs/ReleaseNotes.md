@@ -126,6 +126,19 @@ infrastructure are described first, followed by tool-specific sections.
 
 #### Cross-references
 
+- Fixed missing, repeated and incomplete results of `Find references` in
+  projects that are opened through a symlink, or whose compilation database
+  uses one. Existing background indexes are rebuilt once.
+
+- A header without a compile command now uses the flags of an open file that
+  includes it, even if only one of them is opened through a symlink.
+  ([clangd#2624](https://github.com/clangd/clangd/issues/2624))
+
+- Known limitation: if a directory in a project is a symlink to one outside of
+  it, files that are opened, or listed in the compilation database, by their
+  real path are not matched with the project. Pass `--compile-commands-dir` to
+  use its compilation database for all files.
+
 #### Objective-C
 
 #### Miscellaneous
