@@ -441,6 +441,12 @@ public:
     WallTimerRegion T(Timer);
     return InnerFile->status();
   }
+  // The default implementation returns the path that was used to open the file,
+  // and not its real path.
+  llvm::ErrorOr<std::string> getName() override {
+    WallTimerRegion T(Timer);
+    return InnerFile->getName();
+  }
   llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>>
   getBuffer(const Twine &Name, int64_t FileSize, bool RequiresNullTerminator,
             bool IsVolatile) override {

@@ -71,9 +71,8 @@ bool mayConsiderUnused(const Inclusion &Inc, ParsedAST &AST,
                        const include_cleaner::PragmaIncludes *PI,
                        bool AnalyzeAngledIncludes) {
   assert(Inc.HeaderID);
-  auto HID = static_cast<IncludeStructure::HeaderID>(*Inc.HeaderID);
-  auto FE = AST.getSourceManager().getFileManager().getFileRef(
-      AST.getIncludeStructure().getRealPath(HID));
+  // Not the real path: a builtin header may be a symlink out of the directory.
+  auto FE = AST.getSourceManager().getFileManager().getFileRef(Inc.Resolved);
   assert(FE);
   if (FE->getDir() == AST.getPreprocessor()
                           .getHeaderSearchInfo()

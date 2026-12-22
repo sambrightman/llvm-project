@@ -69,6 +69,7 @@
 #include "llvm/ADT/FunctionExtras.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
@@ -305,6 +306,8 @@ public:
   HeaderIncluderCache() : HeaderToMain(Arena), MainToFirst(Arena) {
     updateMemoryUsage();
   }
+
+  // Headers are identified by their real path.
 
   // Associate each header with MainFile (unless already associated).
   // Headers not in the list will have their associations removed.
@@ -725,6 +728,11 @@ private:
   ParsingCallbacks &Callbacks;
 
   Semaphore &Barrier;
+  /// The real path of the file, to find it in HeaderIncluders. Resolved once,
+  /// as it is needed on every edit. If a symlink in the path changes, the file
+  /// has to be reopened. Empty until it is resolved, or if there is no such
+  /// file.
+  std::string RealPath;
   /// Whether the 'onMainAST' callback ran for the current FileInputs.
   bool RanASTCallback = false;
   /// Guards members used by both TUScheduler and the worker thread.
@@ -873,7 +881,14 @@ void ASTWorker::update(ParseInputs Inputs, WantDiagnostics WantDiags,
     // If we don't have a reliable command for this file, it may be a header.
     // Try to find a file that includes it, to borrow its command.
     if (!Cmd || !isReliable(*Cmd)) {
-      std::string ProxyFile = HeaderIncluders.get(FileName);
+      if (RealPath.empty()) {
+        llvm::SmallString<256> Resolved;
+        if (!Inputs.TFS->view(/*CWD=*/std::nullopt)
+                 ->getRealPath(FileName, Resolved))
+          RealPath = Resolved.str().str();
+      }
+      std::string ProxyFile =
+          HeaderIncluders.get(RealPath.empty() ? FileName : RealPath);
       if (!ProxyFile.empty()) {
         auto ProxyCmd = CDB.getCompileCommand(ProxyFile);
         if (!ProxyCmd || !isReliable(*ProxyCmd)) {

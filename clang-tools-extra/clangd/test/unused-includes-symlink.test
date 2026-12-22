@@ -1,0 +1,41 @@
+# Headers in the resource directory are never reported as unused. That includes
+# ones that are symlinks to another directory, as some package managers do.
+#
+# UNSUPPORTED: system-windows
+#
+# RUN: rm -rf %t
+# RUN: split-file %s %t
+# RUN: mkdir -p %t/resources/include
+# RUN: ln -s %/t/store/stdint.h %t/resources/include/stdint.h
+# RUN: sed -e "s|DIR|%/t|g" %t/compile_commands.json.tmpl > %t/compile_commands.json
+# RUN: sed -e "s|DIR|%/t|g" %t/open.jsonrpc.tmpl > %t/open.jsonrpc
+# RUN: clangd -lit-test -resource-dir=%/t/resources < %t/open.jsonrpc | FileCheck %t/open.jsonrpc
+
+#--- compile_commands.json.tmpl
+[{"directory": "DIR", "command": "clang -nostdlibinc main.c", "file": "DIR/main.c"}]
+
+#--- store/stdint.h
+#pragma once
+typedef int int32_t;
+
+#--- other/stddef.h
+#pragma once
+
+#--- main.c
+
+#--- open.jsonrpc.tmpl
+{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"processId":123,"rootPath":"clangd","capabilities":{},"trace":"off"}}
+---
+{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file://DIR/main.c","languageId":"c","version":1,"text":"#include <stdint.h>\n#include \"other/stddef.h\"\nint x;\n"}}}
+# The other header shows that the check is enabled.
+# CHECK:      "method": "textDocument/publishDiagnostics",
+# CHECK-NOT:  stdint.h is not used
+# CHECK:      stddef.h is not used
+# CHECK-NOT:  stdint.h is not used
+# CHECK:      "id": 1,
+---
+{"jsonrpc":"2.0","id":1,"method":"sync","params":null}
+---
+{"jsonrpc":"2.0","id":2,"method":"shutdown"}
+---
+{"jsonrpc":"2.0","method":"exit"}

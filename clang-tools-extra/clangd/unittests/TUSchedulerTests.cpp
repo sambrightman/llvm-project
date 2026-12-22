@@ -24,13 +24,19 @@
 #include "support/Path.h"
 #include "support/TestTracer.h"
 #include "support/Threading.h"
+#include "support/ThreadsafeFS.h"
 #include "clang/Basic/DiagnosticDriver.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/FunctionExtras.h"
 #include "llvm/ADT/ScopeExit.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/VirtualFileSystem.h"
+#include "llvm/Support/raw_ostream.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include <atomic>
@@ -1424,6 +1430,117 @@ TEST_F(TUSchedulerTests, IncluderCache) {
   EXPECT_THAT(GetFlags(NoCmd), Contains("-DMAIN3"))
       << "association invalidated and then claimed by main3";
 }
+
+// Creating symlinks may need extra privileges on Windows.
+#ifdef LLVM_ON_UNIX
+// Uses the real file system: InMemoryFileSystem::getRealPath() does not resolve
+// symlinks.
+TEST_F(TUSchedulerTests, IncluderCacheSymlink) {
+  llvm::SmallString<256> Root;
+  ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("clangd-includer", Root));
+  auto Cleanup =
+      llvm::scope_exit([&] { llvm::sys::fs::remove_directories(Root); });
+  // The temporary directory may itself be below a symlink, as on macOS.
+  ASSERT_FALSE(llvm::sys::fs::real_path(Root.str(), Root));
+  auto Path = [&](llvm::StringRef Rel) {
+    llvm::SmallString<256> Result = Root;
+    llvm::sys::path::append(Result, Rel);
+    return Result.str().str();
+  };
+  auto Write = [&](llvm::StringRef Rel, llvm::StringRef Contents) {
+    std::error_code EC;
+    llvm::raw_fd_ostream OS(Path(Rel), EC);
+    ASSERT_FALSE(EC) << EC.message();
+    OS << Contents;
+  };
+  // Directory symlink: link -> real. File symlink: real/file_link.h -> target.h
+  ASSERT_FALSE(llvm::sys::fs::create_directory(Path("real")));
+  ASSERT_FALSE(llvm::sys::fs::create_link(Path("real"), Path("link")));
+  ASSERT_FALSE(
+      llvm::sys::fs::create_link(Path("target.h"), Path("real/file_link.h")));
+  for (llvm::StringRef Header :
+       {"real/header.h", "target.h", "real/not_included.h"})
+    Write(Header, ";");
+  const char *MainCode = R"cpp(
+    #include "header.h"
+    #include "file_link.h"
+  )cpp";
+  Write("real/main.cpp", MainCode);
+
+  struct NoHeadersCDB : public GlobalCompilationDatabase {
+    std::optional<tooling::CompileCommand>
+    getCompileCommand(PathRef File) const override {
+      if (!File.ends_with(".cpp"))
+        return std::nullopt;
+      auto Cmd = getFallbackCommand(File);
+      Cmd.Heuristic.clear();
+      Cmd.CommandLine.push_back("-DMAIN");
+      return Cmd;
+    }
+  } CDB;
+  // Counts how often headers are resolved.
+  class CountingFS : public ThreadsafeFS {
+    llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> viewImpl() const override {
+      class CountingVFS : public llvm::vfs::ProxyFileSystem {
+      public:
+        CountingVFS(std::atomic<unsigned> &Count)
+            : ProxyFileSystem(llvm::vfs::createPhysicalFileSystem()),
+              Count(Count) {}
+        std::error_code
+        getRealPath(const llvm::Twine &Path,
+                    llvm::SmallVectorImpl<char> &Output) override {
+          if (llvm::StringRef(Path.str()).ends_with(".h"))
+            ++Count;
+          return ProxyFileSystem::getRealPath(Path, Output);
+        }
+
+      private:
+        std::atomic<unsigned> &Count;
+      };
+      return llvm::makeIntrusiveRefCnt<CountingVFS>(HeadersResolved);
+    }
+
+  public:
+    mutable std::atomic<unsigned> HeadersResolved = {0};
+  } RealFS;
+
+  for (llvm::StringRef Main : {"real/main.cpp", "link/main.cpp"}) {
+    SCOPED_TRACE(Main);
+    TUScheduler S(CDB, optsForTest());
+    auto Update = [&](llvm::StringRef Rel, llvm::StringRef Contents) {
+      ParseInputs Inputs;
+      Inputs.TFS = &RealFS;
+      Inputs.Contents = Contents.str();
+      S.update(Path(Rel), std::move(Inputs), WantDiagnostics::Yes);
+      EXPECT_TRUE(S.blockUntilIdle(timeoutSeconds(60)));
+    };
+    auto GetFlags = [&](llvm::StringRef Rel) {
+      Update(Rel, ";");
+      std::vector<std::string> Flags;
+      S.runWithPreamble("GetFlags", Path(Rel), TUScheduler::StaleOrAbsent,
+                        [&](llvm::Expected<InputsAndPreamble> Inputs) {
+                          ASSERT_FALSE(!Inputs) << Inputs.takeError();
+                          Flags = Inputs->Command.CommandLine;
+                        });
+      EXPECT_TRUE(S.blockUntilIdle(timeoutSeconds(60)));
+      return Flags;
+    };
+    Update(Main, MainCode);
+    for (llvm::StringRef Header : {"real/header.h", "link/header.h", "target.h",
+                                   "real/file_link.h", "link/file_link.h"})
+      EXPECT_THAT(GetFlags(Header), Contains("-DMAIN")) << Header;
+    for (llvm::StringRef Header : {"real/not_included.h", "link/not_included.h",
+                                   "link/does_not_exist.h"})
+      EXPECT_THAT(GetFlags(Header), Not(Contains("-DMAIN"))) << Header;
+
+    // Edits do not resolve the path again.
+    RealFS.HeadersResolved = 0;
+    for (llvm::StringRef Contents : {"int a;", "int b;", "int c;"})
+      Update("link/header.h", Contents);
+    EXPECT_EQ(RealFS.HeadersResolved, 0U);
+  }
+}
+#endif
 
 TEST_F(TUSchedulerTests, PreservesLastActiveFile) {
   for (bool Sync : {false, true}) {
