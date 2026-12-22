@@ -42,8 +42,10 @@ namespace {
 // self edges.
 struct IncludeGraphCollector : public PPCallbacks {
 public:
-  IncludeGraphCollector(const SourceManager &SM, IncludeGraph &IG)
-      : SM(SM), IG(IG) {}
+  IncludeGraphCollector(
+      const SourceManager &SM, IncludeGraph &IG,
+      std::vector<std::pair<std::string, std::string>> &Symlinks)
+      : SM(SM), IG(IG), Symlinks(Symlinks) {}
 
   // Populates everything except direct includes for a node, which represents
   // edges in the include graph and populated in inclusion directive.
@@ -125,8 +127,13 @@ private:
       return std::nullopt;
     auto [It, Inserted] = URIs.try_emplace(&File->getFileEntry());
     if (Inserted)
-      if (auto Path = getCanonicalPath(*File, SM.getFileManager()))
+      if (auto Path = getCanonicalPath(*File, SM.getFileManager())) {
         It->second = URI::create(*Path).toString();
+        // Known since the file was opened, so this needs no system call.
+        auto RealPath = File->getFileEntry().tryGetRealPathName();
+        if (!RealPath.empty() && RealPath != *Path)
+          Symlinks.emplace_back(URI::create(RealPath).toString(), It->second);
+      }
     if (It->second.empty())
       return std::nullopt;
     return It->second;
@@ -134,6 +141,7 @@ private:
 
   const SourceManager &SM;
   IncludeGraph &IG;
+  std::vector<std::pair<std::string, std::string>> &Symlinks;
   // The first name of a file wins, if it is included by several.
   llvm::DenseMap<const FileEntry *, std::string> URIs;
 };
@@ -170,8 +178,8 @@ public:
   std::unique_ptr<ASTConsumer>
   CreateASTConsumer(CompilerInstance &CI, llvm::StringRef InFile) override {
     PI->record(CI.getPreprocessor());
-    CI.getPreprocessor().addPPCallbacks(
-        std::make_unique<IncludeGraphCollector>(CI.getSourceManager(), IG));
+    CI.getPreprocessor().addPPCallbacks(std::make_unique<IncludeGraphCollector>(
+        CI.getSourceManager(), IG, Symlinks));
 
     return index::createIndexingASTConsumer(Collector, Opts,
                                             CI.getPreprocessorPtr());
@@ -204,6 +212,7 @@ public:
         assert(Node.getKeyData() == Node.getValue().URI.data());
 #endif
       Result.Sources = std::move(IG);
+      Result.Symlinks = std::move(Symlinks);
       IndexContentsCallback(std::move(Result));
   }
 
@@ -213,6 +222,7 @@ private:
   std::unique_ptr<include_cleaner::PragmaIncludes> PI;
   index::IndexingOptions Opts;
   IncludeGraph IG;
+  std::vector<std::pair<std::string, std::string>> Symlinks;
 };
 
 } // namespace

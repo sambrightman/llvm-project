@@ -48,6 +48,9 @@ struct IndexFileIn {
   std::optional<IncludeGraph> Sources;
   // This contains only the Directory and CommandLine.
   std::optional<tooling::CompileCommand> Cmd;
+  // Maps URIs of real paths to the ones used in Sources, for files where they
+  // differ. Set by the indexing action, not part of the file format.
+  std::vector<std::pair<std::string, std::string>> Symlinks;
 };
 // Parse an index file. The input must be a RIFF or YAML file.
 llvm::Expected<IndexFileIn> readIndexFile(llvm::StringRef, SymbolOrigin);
