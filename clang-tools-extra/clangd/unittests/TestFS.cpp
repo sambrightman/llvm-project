@@ -13,6 +13,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Path.h"
 #include <optional>
+#include <utility>
 
 namespace clang {
 namespace clangd {
@@ -31,7 +32,8 @@ bool pathConsumeFront(PathRef &Path, PathRef Prefix) {
 
 llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>
 buildTestFS(llvm::StringMap<std::string> const &Files,
-            llvm::StringMap<time_t> const &Timestamps) {
+            llvm::StringMap<time_t> const &Timestamps,
+            llvm::StringMap<std::string> const &Symlinks) {
   llvm::IntrusiveRefCntPtr<llvm::vfs::InMemoryFileSystem> MemFS(
       new llvm::vfs::InMemoryFileSystem);
   MemFS->setCurrentWorkingDirectory(testRoot());
@@ -41,7 +43,50 @@ buildTestFS(llvm::StringMap<std::string> const &Files,
         File, Timestamps.lookup(File),
         llvm::MemoryBuffer::getMemBufferCopy(FileAndContents.second, File));
   }
+  for (auto &LinkAndTarget : Symlinks)
+    MemFS->addSymbolicLink(LinkAndTarget.first(),
+                           testPath(LinkAndTarget.second),
+                           /*ModificationTime=*/0);
   return MemFS;
+}
+
+class RealPathCountingFS::CountingVFS : public llvm::vfs::ProxyFileSystem {
+public:
+  CountingVFS(llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS,
+              const RealPathCountingFS &Parent)
+      : ProxyFileSystem(std::move(FS)), Parent(Parent) {}
+
+  std::error_code getRealPath(const llvm::Twine &Path,
+                              llvm::SmallVectorImpl<char> &Output) override {
+    {
+      std::lock_guard<std::mutex> Lock(Parent.Mu);
+      ++Parent.Counts[Path.str()];
+    }
+    return ProxyFileSystem::getRealPath(Path, Output);
+  }
+
+private:
+  const RealPathCountingFS &Parent;
+};
+
+llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>
+RealPathCountingFS::viewImpl() const {
+  return llvm::makeIntrusiveRefCnt<CountingVFS>(MockFS::viewImpl(), *this);
+}
+
+unsigned
+RealPathCountingFS::count(llvm::function_ref<bool(PathRef)> Filter) const {
+  std::lock_guard<std::mutex> Lock(Mu);
+  unsigned Total = 0;
+  for (const auto &E : Counts)
+    if (Filter(E.first()))
+      Total += E.second;
+  return Total;
+}
+
+void RealPathCountingFS::resetCounts() {
+  std::lock_guard<std::mutex> Lock(Mu);
+  Counts.clear();
 }
 
 MockCompilationDatabase::MockCompilationDatabase(llvm::StringRef Directory,

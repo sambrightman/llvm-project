@@ -15,8 +15,11 @@
 #include "support/Path.h"
 #include "support/ThreadsafeFS.h"
 #include "llvm/ADT/IntrusiveRefCntPtr.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/VirtualFileSystem.h"
+#include <mutex>
 #include <optional>
 
 namespace clang {
@@ -26,13 +29,14 @@ namespace clangd {
 // directories.
 llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>
 buildTestFS(llvm::StringMap<std::string> const &Files,
-            llvm::StringMap<time_t> const &Timestamps = {});
+            llvm::StringMap<time_t> const &Timestamps = {},
+            llvm::StringMap<std::string> const &Symlinks = {});
 
 // A VFS provider that returns TestFSes containing a provided set of files.
 class MockFS : public ThreadsafeFS {
 public:
   IntrusiveRefCntPtr<llvm::vfs::FileSystem> viewImpl() const override {
-    auto MemFS = buildTestFS(Files, Timestamps);
+    auto MemFS = buildTestFS(Files, Timestamps, Symlinks);
     if (!OverlayRealFileSystemForModules)
       return MemFS;
     llvm::IntrusiveRefCntPtr<llvm::vfs::OverlayFileSystem> OverlayFileSystem =
@@ -44,9 +48,26 @@ public:
   // If relative paths are used, they are resolved with testPath().
   llvm::StringMap<std::string> Files;
   llvm::StringMap<time_t> Timestamps;
+  // Maps symlinks to their targets, which can be files or directories.
+  llvm::StringMap<std::string> Symlinks;
   // If true, real file system will be used as fallback for the in-memory one.
   // This is useful for testing module support.
   bool OverlayRealFileSystemForModules = false;
+};
+
+// A MockFS that counts how often paths are resolved with getRealPath().
+class RealPathCountingFS : public MockFS {
+public:
+  IntrusiveRefCntPtr<llvm::vfs::FileSystem> viewImpl() const override;
+
+  // How often paths that Filter accepts were resolved, in total.
+  unsigned count(llvm::function_ref<bool(PathRef)> Filter) const;
+  void resetCounts();
+
+private:
+  class CountingVFS;
+  mutable std::mutex Mu;
+  mutable llvm::StringMap<unsigned> Counts; // GUARDED_BY(Mu)
 };
 
 // A Compilation database that returns a fixed set of compile flags.
