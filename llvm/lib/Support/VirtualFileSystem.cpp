@@ -814,14 +814,21 @@ class InMemoryFileAdaptor : public File {
   const InMemoryFile &Node;
   /// The name to use when returning a Status for this file.
   std::string RequestedName;
+  /// The name of the file with symlinks resolved, or empty if there are none.
+  std::string RealName;
 
 public:
   explicit InMemoryFileAdaptor(const InMemoryFile &Node,
-                               std::string RequestedName)
-      : Node(Node), RequestedName(std::move(RequestedName)) {}
+                               std::string RequestedName, std::string RealName)
+      : Node(Node), RequestedName(std::move(RequestedName)),
+        RealName(std::move(RealName)) {}
 
   llvm::ErrorOr<Status> status() override {
     return Node.getStatus(RequestedName);
+  }
+
+  llvm::ErrorOr<std::string> getName() override {
+    return RealName.empty() ? RequestedName : RealName;
   }
 
   llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>>
@@ -834,7 +841,10 @@ public:
 
   std::error_code close() override { return {}; }
 
-  void setPath(const Twine &Path) override { RequestedName = Path.str(); }
+  void setPath(const Twine &Path) override {
+    RequestedName = Path.str();
+    RealName.clear();
+  }
 };
 } // namespace
 
@@ -1147,6 +1157,7 @@ bool InMemoryFileSystem::addSymbolicLink(
   NewLink.toVector(NewLinkStr);
   Target.toVector(TargetStr);
 
+  HasSymlinks = true;
   return addFile(NewLinkStr, ModificationTime, nullptr, User, Group,
                  sys::fs::file_type::symlink_file, Perms,
                  [&](detail::NewInMemoryNodeInfo NNI) {
@@ -1170,9 +1181,13 @@ InMemoryFileSystem::openFileForRead(const Twine &Path) {
 
   // When we have a file provide a heap-allocated wrapper for the memory buffer
   // to match the ownership semantics for File.
-  if (auto *F = dyn_cast<detail::InMemoryFile>(*Node))
+  if (auto *F = dyn_cast<detail::InMemoryFile>(*Node)) {
+    SmallString<128> RealName;
+    if (HasSymlinks && getRealPath(Path, RealName))
+      RealName.clear();
     return std::unique_ptr<File>(
-        new detail::InMemoryFileAdaptor(*F, Path.str()));
+        new detail::InMemoryFileAdaptor(*F, Path.str(), RealName.str().str()));
+  }
 
   // FIXME: errc::not_a_file?
   return make_error_code(llvm::errc::invalid_argument);
@@ -1274,6 +1289,39 @@ std::error_code InMemoryFileSystem::getRealPath(const Twine &Path,
   if (auto EC = makeAbsolute(Output))
     return EC;
   llvm::sys::path::remove_dots(Output, /*remove_dot_dot=*/true);
+  return HasSymlinks ? resolveSymlinks(Output) : std::error_code();
+}
+
+std::error_code InMemoryFileSystem::resolveSymlinks(SmallVectorImpl<char> &Path,
+                                                    size_t SymlinkDepth) const {
+  StringRef Original(Path.data(), Path.size());
+  // Lookups treat the path as relative without a root directory.
+  if (!llvm::sys::path::has_root_directory(Original))
+    return {};
+
+  // Add one component at a time. All before it are resolved.
+  SmallString<128> Result = llvm::sys::path::root_path(Original);
+  StringRef Relative = llvm::sys::path::relative_path(Original);
+  for (auto I = llvm::sys::path::begin(Relative),
+            E = llvm::sys::path::end(Relative);
+       I != E; ++I) {
+    llvm::sys::path::append(Result, *I);
+    auto Node = lookupNode(Result, /*FollowFinalSymlink=*/false);
+    if (!Node)
+      continue; // Does not exist, so it is not a symlink.
+    auto *Symlink = dyn_cast<detail::InMemorySymbolicLink>(*Node);
+    if (!Symlink)
+      continue;
+    if (SymlinkDepth > MaxSymlinkDepth)
+      return errc::no_such_file_or_directory;
+    Result = Symlink->getTargetPath();
+    if (std::error_code EC = makeAbsolute(Result))
+      return EC;
+    llvm::sys::path::remove_dots(Result, /*remove_dot_dot=*/true);
+    if (std::error_code EC = resolveSymlinks(Result, SymlinkDepth + 1))
+      return EC;
+  }
+  Path.assign(Result.begin(), Result.end());
   return {};
 }
 

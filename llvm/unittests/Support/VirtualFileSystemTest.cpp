@@ -1608,6 +1608,239 @@ TEST_F(InMemoryFileSystemTest, AddRecursiveSymlink) {
   EXPECT_EQ(Stat.getError(), errc::no_such_file_or_directory);
 }
 
+class InMemorySymlinkTest : public InMemoryFileSystemTest {
+protected:
+  InMemorySymlinkTest() { FS.setCurrentWorkingDirectory("/"); }
+
+  void addFile(StringRef Path) {
+    EXPECT_TRUE(FS.addFile(Path, 0, MemoryBuffer::getMemBufferCopy(Path)));
+  }
+  void addLink(StringRef Path, StringRef Target) {
+    EXPECT_TRUE(FS.addSymbolicLink(Path, Target, 0));
+  }
+  std::string realPath(StringRef Path) {
+    SmallString<64> Output;
+    if (std::error_code EC = FS.getRealPath(Path, Output))
+      return "error: " + EC.message();
+    return sys::path::convert_to_slash(Output);
+  }
+  std::string openedName(StringRef Path) {
+    auto File = FS.openFileForRead(Path);
+    if (!File)
+      return "error: " + File.getError().message();
+    return sys::path::convert_to_slash(*(*File)->getName());
+  }
+};
+
+TEST_F(InMemorySymlinkTest, GetRealPath) {
+  addFile("/real/dir/file");
+  addLink("/dir_link", "/real/dir");
+  addLink("/real/file_link", "/real/dir/file");
+  addLink("/link_to_links", "/real");
+  addLink("/real/dir/up", "/real");
+
+  EXPECT_EQ(realPath("/"), "/");
+  EXPECT_EQ(realPath("/real/dir/file"), "/real/dir/file");
+  EXPECT_EQ(realPath("/dir_link"), "/real/dir");
+  EXPECT_EQ(realPath("/dir_link/"), "/real/dir");
+  EXPECT_EQ(realPath("/dir_link/file"), "/real/dir/file");
+  EXPECT_EQ(realPath("/real/file_link"), "/real/dir/file");
+  // Several symlinks in one path.
+  EXPECT_EQ(realPath("/link_to_links/file_link"), "/real/dir/file");
+  EXPECT_EQ(realPath("/dir_link/up/dir/up/file_link"), "/real/dir/file");
+}
+
+TEST_F(InMemorySymlinkTest, GetRealPathTargetHasSymlinks) {
+  addFile("/real/dir/file");
+  addLink("/a", "/real");
+  addLink("/b", "/a/dir");
+  addLink("/c", "/b/file");
+  EXPECT_EQ(realPath("/b"), "/real/dir");
+  EXPECT_EQ(realPath("/b/file"), "/real/dir/file");
+  EXPECT_EQ(realPath("/c"), "/real/dir/file");
+}
+
+TEST_F(InMemorySymlinkTest, GetRealPathDots) {
+  addFile("/real/dir/file");
+  addFile("/file");
+  addLink("/link", "/real/dir");
+  addLink("/dots", "/real/./other/../dir");
+  EXPECT_EQ(realPath("/link/./file"), "/real/dir/file");
+  EXPECT_EQ(realPath("/dots/file"), "/real/dir/file");
+  // Unlike in the real file system, dots are removed before symlinks are
+  // resolved. Lookups do the same if paths are normalized.
+  EXPECT_EQ(realPath("/link/../file"), "/file");
+}
+
+TEST_F(InMemorySymlinkTest, GetRealPathWorkingDirectory) {
+  addFile("/real/dir/file");
+  addLink("/link", "/real");
+  FS.setCurrentWorkingDirectory("/link");
+  EXPECT_EQ(realPath("."), "/real");
+  EXPECT_EQ(realPath("dir/file"), "/real/dir/file");
+  EXPECT_EQ(openedName("dir/file"), "/real/dir/file");
+  FS.setCurrentWorkingDirectory("/link/dir");
+  EXPECT_EQ(realPath("file"), "/real/dir/file");
+}
+
+// Relative targets are resolved against the working directory, not against the
+// directory of the symlink. getRealPath() has to agree with the lookup.
+TEST_F(InMemorySymlinkTest, GetRealPathRelativeTarget) {
+  addFile("/a/target/file");
+  addFile("/b/target/file");
+  addLink("/link", "target");
+  for (StringRef Dir : {"/a", "/b"}) {
+    FS.setCurrentWorkingDirectory(Dir);
+    std::string Expected = (Dir + "/target/file").str();
+    EXPECT_EQ(realPath("/link/file"), Expected);
+    EXPECT_EQ(FS.status("/link/file")->getUniqueID(),
+              FS.status(Expected)->getUniqueID());
+  }
+}
+
+// As without symlinks, files need not exist.
+TEST_F(InMemorySymlinkTest, GetRealPathMissingFile) {
+  addFile("/real/file");
+  addLink("/link", "/real");
+  addLink("/file_link", "/real/file");
+  addLink("/broken", "/missing");
+  addLink("/broken_below_link", "/link/missing");
+  EXPECT_EQ(realPath("/link/missing/file"), "/real/missing/file");
+  EXPECT_EQ(realPath("/broken"), "/missing");
+  EXPECT_EQ(realPath("/broken/file"), "/missing/file");
+  EXPECT_EQ(realPath("/broken_below_link/file"), "/real/missing/file");
+  EXPECT_EQ(realPath("/file_link/not_a_dir"), "/real/file/not_a_dir");
+}
+
+TEST_F(InMemorySymlinkTest, GetRealPathLoop) {
+  addLink("/a", "/b");
+  addLink("/b", "/a");
+  addLink("/self", "/self/dir");
+  for (StringRef Path : {"/a", "/b/file", "/self", "/self/file"}) {
+    SmallString<64> Output;
+    EXPECT_EQ(FS.getRealPath(Path, Output), errc::no_such_file_or_directory)
+        << Path;
+  }
+}
+
+// getRealPath() has the same limit for symlinks as lookups.
+TEST_F(InMemorySymlinkTest, GetRealPathManySymlinks) {
+  addFile("/real/file");
+  addLink("/chain0", "/real");
+  const unsigned Max = vfs::InMemoryFileSystem::MaxSymlinkDepth;
+  for (unsigned I = 1; I < Max + 5; ++I)
+    addLink("/chain" + std::to_string(I), "/chain" + std::to_string(I - 1));
+  unsigned NumFound = 0;
+  for (unsigned I = 0; I < Max + 5; ++I) {
+    std::string Path = "/chain" + std::to_string(I) + "/file";
+    SmallString<64> Output;
+    bool Found = FS.exists(Path);
+    NumFound += Found;
+    EXPECT_EQ(!FS.getRealPath(Path, Output), Found) << Path;
+  }
+  EXPECT_GT(NumFound, 1U);
+  EXPECT_LT(NumFound, Max + 5);
+
+  // The limit is for symlinks that point to symlinks. There can be more of them
+  // in a path.
+  addLink("/real/self", "/real");
+  std::string Path = "/real";
+  for (unsigned I = 0; I < 2 * Max; ++I)
+    Path += "/self";
+  Path += "/file";
+  EXPECT_TRUE(FS.exists(Path));
+  EXPECT_EQ(realPath(Path), "/real/file");
+}
+
+TEST_F(InMemorySymlinkTest, GetRealPathDriveLetter) {
+  if (!sys::path::is_style_windows(sys::path::Style::native))
+    GTEST_SKIP() << "Needs Windows paths";
+  FS.setCurrentWorkingDirectory("C:\\");
+  addFile("C:\\real\\file");
+  addLink("C:\\link", "C:\\real");
+  EXPECT_EQ(realPath("C:\\link\\file"), "C:/real/file");
+  EXPECT_EQ(openedName("C:\\link\\file"), "C:/real/file");
+}
+
+TEST_F(InMemorySymlinkTest, OpenedFileName) {
+  addFile("/real/file");
+  // Files opened before there are symlinks behave the same.
+  EXPECT_EQ(openedName("/real/file"), "/real/file");
+  addLink("/link", "/real");
+  addLink("/file_link", "/link/file");
+  EXPECT_EQ(openedName("/real/file"), "/real/file");
+
+  for (StringRef Path : {"/link/file", "/file_link"}) {
+    auto File = FS.openFileForRead(Path);
+    ASSERT_FALSE(File.getError());
+    // Like for the real file system, only the status has the requested name.
+    EXPECT_EQ(sys::path::convert_to_slash(*(*File)->getName()), "/real/file");
+    EXPECT_EQ((*File)->status()->getName(), Path);
+    EXPECT_EQ((*(*File)->getBuffer(Path))->getBuffer(), "/real/file");
+  }
+
+  auto Renamed =
+      vfs::File::getWithPath(FS.openFileForRead("/link/file"), "/other");
+  ASSERT_FALSE(Renamed.getError());
+  EXPECT_EQ(*(*Renamed)->getName(), "/other");
+  EXPECT_EQ((*Renamed)->status()->getName(), "/other");
+}
+
+// A hard link is a name of its own.
+TEST_F(InMemorySymlinkTest, HardLinks) {
+  addFile("/real/file");
+  addLink("/link", "/real");
+  EXPECT_TRUE(FS.addHardLink("/real/hard", "/link/file"));
+  EXPECT_EQ(realPath("/link/hard"), "/real/hard");
+  EXPECT_EQ(openedName("/link/hard"), "/real/hard");
+}
+
+#ifdef LLVM_ON_UNIX
+// Creates the same files and symlinks in the real file system and compares.
+TEST_F(InMemorySymlinkTest, MatchesRealFileSystem) {
+  TempDir Dir("in-memory-symlinks", /*Unique=*/true);
+  auto InRoot = [&](StringRef Rel) { return Dir.path(Rel).str().str(); };
+
+  ASSERT_FALSE(sys::fs::create_directories(InRoot("real/dir")));
+  std::vector<std::unique_ptr<TempFile>> Files;
+  for (StringRef Rel : {"real/file", "real/dir/file"}) {
+    Files.push_back(std::make_unique<TempFile>(InRoot(Rel), "", "content"));
+    addFile(InRoot(Rel));
+  }
+  std::vector<std::unique_ptr<TempLink>> Links;
+  for (auto [Rel, Target] :
+       std::vector<std::pair<StringRef, StringRef>>{{"link", "real"},
+                                                    {"chain", "link/dir"},
+                                                    {"file_link", "chain/file"},
+                                                    {"real/dir/up", "real"},
+                                                    {"broken", "missing"},
+                                                    {"loop", "loop"}}) {
+    Links.push_back(std::make_unique<TempLink>(InRoot(Target), InRoot(Rel)));
+    addLink(InRoot(Rel), InRoot(Target));
+  }
+
+  auto Real = vfs::createPhysicalFileSystem();
+  for (StringRef Rel :
+       {"real", "real/file", "link", "link/file", "link/dir/file", "chain",
+        "chain/file", "chain/up/file", "chain/up/dir/up/dir/file", "file_link",
+        "link/missing", "broken", "loop", "loop/file"}) {
+    SCOPED_TRACE(Rel);
+    std::string Path = InRoot(Rel);
+    ASSERT_EQ(FS.exists(Path), Real->exists(Path));
+    if (!FS.exists(Path))
+      continue; // The in-memory file system also resolves missing files.
+    SmallString<128> Expected;
+    ASSERT_FALSE(Real->getRealPath(Path, Expected));
+    EXPECT_EQ(realPath(Path), Expected);
+    if (Real->status(Path)->isDirectory())
+      continue;
+    auto File = Real->openFileForRead(Path);
+    ASSERT_FALSE(File.getError());
+    EXPECT_EQ(openedName(Path), *(*File)->getName());
+  }
+}
+#endif
+
 TEST_F(InMemoryFileSystemTest, DirectoryIteratorWithSymlinkToAFile) {
   std::error_code EC;
 
