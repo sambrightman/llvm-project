@@ -8,7 +8,7 @@ set(CLANGD_TEST_DEPS
   )
 
 if (LLVM_INCLUDE_BENCHMARKS)
-  list(APPEND CLANGD_TEST_DEPS IndexBenchmark)
+  list(APPEND CLANGD_TEST_DEPS BackgroundIndexBenchmark IndexBenchmark)
 endif()
 
 if(CLANGD_BUILD_XPC)
