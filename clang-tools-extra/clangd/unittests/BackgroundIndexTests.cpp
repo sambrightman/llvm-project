@@ -9,18 +9,12 @@
 #include "index/Background.h"
 #include "index/BackgroundRebuild.h"
 #include "index/MemIndex.h"
-#include "support/ThreadsafeFS.h"
 #include "support/Trace.h"
 #include "clang/Tooling/ArgumentsAdjusters.h"
 #include "clang/Tooling/CompilationDatabase.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/SmallString.h"
-#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
-#include "llvm/Support/Path.h"
 #include "llvm/Support/ScopedPrinter.h"
-#include "llvm/Support/VirtualFileSystem.h"
-#include "llvm/Support/raw_ostream.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include <deque>
@@ -911,91 +905,25 @@ TEST_F(BackgroundIndexTest, NoDotsInAbsPath) {
   }
 }
 
-// Creating symlinks may need extra privileges on Windows.
-#ifdef LLVM_ON_UNIX
-// Uses the real file system. InMemoryFileSystem::getRealPath() does not resolve
-// symlinks, and its files do not report their real path once they are opened.
 class BackgroundIndexSymlinkTest : public BackgroundIndexTest {
 protected:
-  // Counts how often each path is resolved.
-  class CountingFS : public ThreadsafeFS {
-  public:
-    unsigned maxResolved(llvm::StringRef Prefix) const {
-      std::lock_guard<std::mutex> Lock(Mu);
-      unsigned Max = 0;
-      for (const auto &E : Resolved)
-        if (E.first().starts_with(Prefix))
-          Max = std::max(Max, E.second);
-      return Max;
-    }
+  BackgroundIndexSymlinkTest() { FS.Symlinks[testPath("link")] = "real"; }
 
-  private:
-    llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> viewImpl() const override {
-      class CountingVFS : public llvm::vfs::ProxyFileSystem {
-      public:
-        CountingVFS(llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> FS,
-                    const CountingFS &Parent)
-            : ProxyFileSystem(std::move(FS)), Parent(Parent) {}
-        std::error_code
-        getRealPath(const llvm::Twine &Path,
-                    llvm::SmallVectorImpl<char> &Output) override {
-          {
-            std::lock_guard<std::mutex> Lock(Parent.Mu);
-            ++Parent.Resolved[Path.str()];
-          }
-          return ProxyFileSystem::getRealPath(Path, Output);
-        }
-
-      private:
-        const CountingFS &Parent;
-      };
-      return llvm::makeIntrusiveRefCnt<CountingVFS>(
-          llvm::vfs::createPhysicalFileSystem(), *this);
-    }
-
-    mutable std::mutex Mu;
-    mutable llvm::StringMap<unsigned> Resolved;
-  };
-
-  void SetUp() override {
-    ASSERT_FALSE(llvm::sys::fs::createUniqueDirectory("clangd-symlink", Root));
-    // The temporary directory may itself be below a symlink, as on macOS.
-    ASSERT_FALSE(llvm::sys::fs::real_path(Root.str(), Root));
-    ASSERT_FALSE(llvm::sys::fs::create_directory(path("real")));
-    link(path("real"), "link");
-  }
-  void TearDown() override { llvm::sys::fs::remove_directories(Root); }
-
-  std::string path(llvm::StringRef Rel) const {
-    llvm::SmallString<256> Result = Root;
-    llvm::sys::path::append(Result, Rel);
-    return Result.str().str();
-  }
   std::string uri(llvm::StringRef Rel) const {
-    return URI::create(path(Rel)).toString();
-  }
-  void write(llvm::StringRef Rel, llvm::StringRef Contents) {
-    std::error_code EC;
-    llvm::raw_fd_ostream OS(path(Rel), EC);
-    ASSERT_FALSE(EC) << EC.message();
-    OS << Contents;
-  }
-  void link(llvm::StringRef Target, llvm::StringRef Rel) {
-    ASSERT_FALSE(llvm::sys::fs::create_link(Target, path(Rel)));
+    return URI::create(testPath(Rel)).toString();
   }
   void addCommand(OverlayCDB &CDB, llvm::StringRef Rel,
                   std::vector<std::string> Flags = {}) {
     tooling::CompileCommand Cmd;
-    Cmd.Filename = path(Rel);
-    Cmd.Directory = Root.str().str();
-    Cmd.CommandLine = {"clang++", "-nostdinc"};
+    Cmd.Filename = testPath(Rel);
+    Cmd.Directory = testRoot();
+    Cmd.CommandLine = {"clang++"};
     llvm::append_range(Cmd.CommandLine, Flags);
     Cmd.CommandLine.push_back(Cmd.Filename);
     CDB.setCompileCommand(Cmd.Filename, Cmd);
   }
 
-  llvm::SmallString<256> Root;
-  CountingFS FS;
+  RealPathCountingFS FS;
   llvm::StringMap<std::string> Storage;
   size_t CacheHits = 0;
   MemoryShardStorage MSS{Storage, CacheHits};
@@ -1004,9 +932,9 @@ protected:
 // The compilation database names the source files through a symlink. They have
 // to be recorded under the same path as the symbols and references in them.
 TEST_F(BackgroundIndexSymlinkTest, SourceFiles) {
-  write("real/a.h", "void a();");
-  write("real/a.cc", "#include \"a.h\"\nvoid a() {}");
-  write("real/b.cc", "#include \"a.h\"\nvoid b() { a(); }");
+  FS.Files[testPath("real/a.h")] = "void a();";
+  FS.Files[testPath("real/a.cc")] = "#include \"a.h\"\nvoid a() {}";
+  FS.Files[testPath("real/b.cc")] = "#include \"a.h\"\nvoid b() { a(); }";
   auto Expect = [&](const SymbolIndex &Idx) {
     auto Syms = runFuzzyFind(Idx, "");
     EXPECT_THAT(
@@ -1031,8 +959,8 @@ TEST_F(BackgroundIndexSymlinkTest, SourceFiles) {
     Expect(Idx);
   }
   EXPECT_THAT(Storage.keys(),
-              UnorderedElementsAre(path("real/a.h"), path("real/a.cc"),
-                                   path("real/b.cc")));
+              UnorderedElementsAre(testPath("real/a.h"), testPath("real/a.cc"),
+                                   testPath("real/b.cc")));
 
   // The shards are found again, and are up to date.
   CacheHits = 0;
@@ -1047,7 +975,7 @@ TEST_F(BackgroundIndexSymlinkTest, SourceFiles) {
     };
     BackgroundIndex Idx(
         FS, CDB, [&](llvm::StringRef) { return &MSS; }, std::move(Opts));
-    Idx.enqueue({path("link/a.cc"), path("link/b.cc")});
+    Idx.enqueue({testPath("link/a.cc"), testPath("link/b.cc")});
     ASSERT_TRUE(Idx.blockUntilIdleForTest());
     EXPECT_EQ(CacheHits, 3U);
     EXPECT_EQ(Indexed, 1U) << "only the task that loads the shards";
@@ -1056,14 +984,14 @@ TEST_F(BackgroundIndexSymlinkTest, SourceFiles) {
 
   // A stale file is indexed again, with the command for the path in the
   // compilation database.
-  write("real/b.cc", "#include \"a.h\"\nvoid c() { a(); }");
+  FS.Files[testPath("real/b.cc")] = "#include \"a.h\"\nvoid c() { a(); }";
   {
     OverlayCDB CDB(/*Base=*/nullptr);
     addCommand(CDB, "link/a.cc");
     addCommand(CDB, "link/b.cc");
     BackgroundIndex Idx(FS, CDB, [&](llvm::StringRef) { return &MSS; },
                         /*Opts=*/{});
-    Idx.enqueue({path("link/a.cc"), path("link/b.cc")});
+    Idx.enqueue({testPath("link/a.cc"), testPath("link/b.cc")});
     ASSERT_TRUE(Idx.blockUntilIdleForTest());
     EXPECT_THAT(runFuzzyFind(Idx, ""),
                 UnorderedElementsAre(named("a"), named("c")));
@@ -1074,16 +1002,17 @@ TEST_F(BackgroundIndexSymlinkTest, SourceFiles) {
 // in the include graph. Two names of a file may have different compile
 // commands.
 TEST_F(BackgroundIndexSymlinkTest, FilesThatAreSymlinks) {
-  write("shared.h", "void in_header();");
-  write("impl.cc", "#include \"real/x.h\"\nvoid NAME() { in_header(); }");
-  link(path("shared.h"), "real/x.h");
-  link(path("impl.cc"), "one.cc");
-  link(path("impl.cc"), "two.cc");
+  FS.Files[testPath("shared.h")] = "void in_header();";
+  FS.Files[testPath("impl.cc")] =
+      "#include \"real/x.h\"\nvoid NAME() { in_header(); }";
+  FS.Symlinks[testPath("real/x.h")] = "shared.h";
+  FS.Symlinks[testPath("one.cc")] = "impl.cc";
+  FS.Symlinks[testPath("two.cc")] = "impl.cc";
   OverlayCDB CDB(/*Base=*/nullptr);
   BackgroundIndex Idx(FS, CDB, [&](llvm::StringRef) { return &MSS; },
                       /*Opts=*/{});
-  addCommand(CDB, "one.cc", {"-DNAME=one", "-I" + Root.str().str()});
-  addCommand(CDB, "two.cc", {"-DNAME=two", "-I" + Root.str().str()});
+  addCommand(CDB, "one.cc", {"-DNAME=one", std::string("-I") + testRoot()});
+  addCommand(CDB, "two.cc", {"-DNAME=two", std::string("-I") + testRoot()});
   ASSERT_TRUE(Idx.blockUntilIdleForTest());
   EXPECT_THAT(runFuzzyFind(Idx, ""),
               UnorderedElementsAre(AllOf(named("in_header"), declared()),
@@ -1091,24 +1020,32 @@ TEST_F(BackgroundIndexSymlinkTest, FilesThatAreSymlinks) {
                                    AllOf(named("two"), defined())));
 }
 
-// Resolving symlinks is slow on some file systems.
+// Resolving symlinks is slow on some file systems. It should be done for each
+// directory, not for each file.
 TEST_F(BackgroundIndexSymlinkTest, ResolvesDirectoriesOnce) {
-  std::string Main;
-  for (unsigned I = 0; I < 20; ++I) {
-    std::string Name = llvm::formatv("h{0}.h", I);
-    write("real/" + Name, llvm::formatv("#pragma once\nvoid f{0}();", I).str());
-    Main += "#include \"" + Name + "\"\n#include \"" + Name + "\"\n";
-  }
-  write("real/a.cc", Main);
-  OverlayCDB CDB(/*Base=*/nullptr);
-  BackgroundIndex Idx(FS, CDB, [&](llvm::StringRef) { return &MSS; },
-                      /*Opts=*/{});
-  addCommand(CDB, "link/a.cc");
-  ASSERT_TRUE(Idx.blockUntilIdleForTest());
-  // Once to look for the shard, and once to index the file.
-  EXPECT_LE(FS.maxResolved(Root), 2U);
+  auto CountWithHeaders = [&](unsigned NumHeaders) {
+    std::string Main;
+    for (unsigned I = 0; I < NumHeaders; ++I) {
+      std::string Name = llvm::formatv("h{0}.h", I);
+      FS.Files[testPath("real/" + Name)] =
+          llvm::formatv("#pragma once\nvoid f{0}();", I).str();
+      Main += "#include \"" + Name + "\"\n#include \"" + Name + "\"\n";
+    }
+    FS.Files[testPath("real/a.cc")] = Main;
+    Storage.clear();
+    FS.resetCounts();
+    OverlayCDB CDB(/*Base=*/nullptr);
+    BackgroundIndex Idx(FS, CDB, [&](llvm::StringRef) { return &MSS; },
+                        /*Opts=*/{});
+    addCommand(CDB, "link/a.cc");
+    EXPECT_TRUE(Idx.blockUntilIdleForTest());
+    EXPECT_EQ(runFuzzyFind(Idx, "").size(), NumHeaders);
+    return FS.count([](PathRef) { return true; });
+  };
+  unsigned Few = CountWithHeaders(2);
+  EXPECT_GT(Few, 0U);
+  EXPECT_EQ(CountWithHeaders(20), Few);
 }
-#endif
 
 TEST_F(BackgroundIndexTest, UncompilableFiles) {
   MockFS FS;

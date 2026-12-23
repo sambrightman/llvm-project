@@ -579,6 +579,13 @@ class LLVM_ABI InMemoryFileSystem
   std::unique_ptr<detail::InMemoryDirectory> Root;
   std::string WorkingDirectory;
   bool UseNormalizedPaths = true;
+  // Whether addSymbolicLink() was called. Avoids needless lookups otherwise.
+  bool HasSymlinks = false;
+
+  /// Resolves all symlinks in \p Path, which must be absolute and have no dots.
+  /// \p SymlinkDepth is used like in lookupNode().
+  std::error_code resolveSymlinks(SmallVectorImpl<char> &Path,
+                                  size_t SymlinkDepth = 0) const;
 
 public:
   static const char ID;
@@ -679,8 +686,9 @@ public:
   /// directory and normalizing the path (e.g. remove dots). If the current
   /// working directory is not set, this returns errc::operation_not_permitted.
   ///
-  /// This doesn't resolve symlinks as they are not supported in in-memory file
-  /// system.
+  /// Resolves the symlinks that were added with addSymbolicLink(). Unlike for
+  /// the real file system, \p Path need not exist. The part of it that does not
+  /// is kept as it is.
   std::error_code getRealPath(const Twine &Path,
                               SmallVectorImpl<char> &Output) override;
   std::error_code isLocal(const Twine &Path, bool &Result) override;

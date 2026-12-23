@@ -1,0 +1,20 @@
+# The benchmark creates symlinks, which may need extra privileges on Windows.
+# UNSUPPORTED: system-windows
+# REQUIRES: have-benchmarks
+# RUN: %clangd-benchmark-dir/BackgroundIndexBenchmark --benchmark_min_time=0.01 2>/dev/null | FileCheck %s --implicit-check-not=ERROR
+# CHECK: indexProject/symlink:0/dirs:1/
+# CHECK: indexProject/symlink:1/dirs:1/
+# CHECK: indexProject/symlink:0/dirs:50/
+# CHECK: indexProject/symlink:1/dirs:50/
+# CHECK: loadIndex/symlink:0/dirs:1/
+# CHECK: loadIndex/symlink:1/dirs:1/
+# CHECK: loadIndex/symlink:0/dirs:50/
+# CHECK: loadIndex/symlink:1/dirs:50/
+# CHECK: editSource/symlink:0/dirs:1/
+# CHECK: editSource/symlink:1/dirs:1/
+# CHECK: editSource/symlink:0/dirs:50/
+# CHECK: editSource/symlink:1/dirs:50/
+# CHECK: editHeader/symlink:0/dirs:1/
+# CHECK: editHeader/symlink:1/dirs:1/
+# CHECK: editHeader/symlink:0/dirs:50/
+# CHECK: editHeader/symlink:1/dirs:50/
